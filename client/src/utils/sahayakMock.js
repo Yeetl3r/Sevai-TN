@@ -1,7 +1,118 @@
-// 3 hardcoded beneficiary profiles the Sahayak can "scan" via code.
-// Audit log lives in localStorage under 'sevai_audit_log'.
+// Delegated Sahayak session helpers (cryptographically generated PIN + 1-hour expiry)
+// plus 3 demonstration beneficiary profiles and audit logging in localStorage.
 
-export const SAHAYAK_PIN = '9999';
+export const SAHAYAK_SESSION_TTL_MS = 60 * 60 * 1000; // 1 hour (3,600,000 ms)
+const SESSION_KEY = 'sevai_sahayak_session';
+const AUDIT_KEY = 'sevai_audit_log';
+
+/**
+ * Generate a cryptographically random numeric PIN of length 4..6 using
+ * Web Crypto getRandomValues with rejection sampling to eliminate modulo bias.
+ */
+export const generateSahayakPin = (length = 6) => {
+  if (!Number.isInteger(length) || length < 4 || length > 6) {
+    throw new RangeError('Sahayak PIN length must be an integer between 4 and 6');
+  }
+  const cryptoObj = globalThis.crypto;
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
+    throw new Error('Secure random generator unavailable');
+  }
+
+  const maxUnbiased = Math.floor(0x100000000 / 10) * 10;
+  const buf = new Uint32Array(1);
+  let pin = '';
+  while (pin.length < length) {
+    cryptoObj.getRandomValues(buf);
+    if (buf[0] < maxUnbiased) {
+      pin += String(buf[0] % 10);
+    }
+  }
+  return pin;
+};
+
+const constantTimeEqual = (a, b) => {
+  const sa = String(a);
+  const sb = String(b);
+  if (sa.length !== sb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < sa.length; i++) {
+    diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  }
+  return diff === 0;
+};
+
+export const createSahayakSession = ({
+  now = Date.now(),
+  ttlMs = SAHAYAK_SESSION_TTL_MS,
+  pinLength = 6,
+} = {}) => ({
+  pin: generateSahayakPin(pinLength),
+  createdAt: now,
+  expiresAt: now + ttlMs,
+  unlocked: false,
+  unlockedAt: null,
+  beneficiaryId: null,
+});
+
+export const isSessionExpired = (session, now = Date.now()) => {
+  if (!session || typeof session.expiresAt !== 'number') return true;
+  return now >= session.expiresAt;
+};
+
+export const getSessionRemainingMs = (session, now = Date.now()) => {
+  if (!session || typeof session.expiresAt !== 'number') return 0;
+  return Math.max(0, session.expiresAt - now);
+};
+
+export const verifySahayakPin = (session, enteredPin, now = Date.now()) => {
+  if (isSessionExpired(session, now)) {
+    return { ok: false, reason: 'expired' };
+  }
+  const candidate = String(enteredPin || '').trim();
+  if (!candidate || !constantTimeEqual(candidate, session.pin)) {
+    return { ok: false, reason: 'invalid_pin' };
+  }
+  return {
+    ok: true,
+    session: {
+      ...session,
+      unlocked: true,
+      unlockedAt: now,
+    },
+  };
+};
+
+export const saveSahayakSession = (session) => {
+  if (typeof sessionStorage === 'undefined') return;
+  if (!session) {
+    sessionStorage.removeItem(SESSION_KEY);
+    return;
+  }
+  sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+};
+
+export const clearSahayakSession = () => {
+  if (typeof sessionStorage === 'undefined') return;
+  sessionStorage.removeItem(SESSION_KEY);
+  sessionStorage.removeItem('sevai_sahayak_beneficiary');
+};
+
+export const loadSahayakSession = (now = Date.now()) => {
+  if (typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (isSessionExpired(parsed, now)) {
+      clearSahayakSession();
+      return null;
+    }
+    return parsed;
+  } catch {
+    clearSahayakSession();
+    return null;
+  }
+};
 
 export const BENEFICIARIES = {
   '100100': {
@@ -12,6 +123,7 @@ export const BENEFICIARIES = {
     caste: 'OBC',
     occupation: 'homemaker',
     annual_income: 65000,
+    state: 'Tamil Nadu',
     district: 'madurai',
     taluk: 'Madurai South',
     land_acres: 0,
@@ -26,6 +138,7 @@ export const BENEFICIARIES = {
     caste: 'SC',
     occupation: 'farmer',
     annual_income: 120000,
+    state: 'Tamil Nadu',
     district: 'thanjavur',
     taluk: 'Kumbakonam',
     land_acres: 1.5,
@@ -40,6 +153,7 @@ export const BENEFICIARIES = {
     caste: 'SC',
     occupation: 'student',
     annual_income: 90000,
+    state: 'Tamil Nadu',
     district: 'coimbatore',
     taluk: 'Pollachi',
     land_acres: 0,
@@ -48,9 +162,8 @@ export const BENEFICIARIES = {
   },
 };
 
-const AUDIT_KEY = 'sevai_audit_log';
-
 export const getAuditLog = () => {
+  if (typeof localStorage === 'undefined') return [];
   try {
     return JSON.parse(localStorage.getItem(AUDIT_KEY) || '[]');
   } catch {
@@ -59,9 +172,13 @@ export const getAuditLog = () => {
 };
 
 export const appendAudit = (entry) => {
+  if (typeof localStorage === 'undefined') return;
   const log = getAuditLog();
   log.unshift({ timestamp: Date.now(), ...entry });
   localStorage.setItem(AUDIT_KEY, JSON.stringify(log.slice(0, 100)));
 };
 
-export const clearAudit = () => localStorage.removeItem(AUDIT_KEY);
+export const clearAudit = () => {
+  if (typeof localStorage === 'undefined') return;
+  localStorage.removeItem(AUDIT_KEY);
+};

@@ -1,13 +1,21 @@
 /**
  * extractDocument.js
  * POST /api/extract-document
- * Accepts a base64 data-URL image, sends to Claude vision, returns structured doc data.
- * Falls back to a deterministic mock when no ANTHROPIC_API_KEY is set.
+ * Accepts a base64 data-URL image (JPEG, PNG, or WEBP only), sends it to
+ * Claude Vision when ANTHROPIC_API_KEY is configured, and returns structured
+ * document fields. Falls back to a deterministic mock when unconfigured.
  */
 import { Router } from 'express';
 import { getClaude, MODEL } from '../middleware/claudeClient.js';
 
-const router = Router();
+export const ALLOWED_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+]);
+
+// ~1.5 MB decoded image inside the 2 MB JSON envelope
+export const MAX_IMAGE_DATA_URL_CHARS = 2 * 1024 * 1024;
 
 const SYSTEM_PROMPT =
   'You are an OCR assistant extracting data from an Indian government ID document (Aadhaar, Voter ID, Ration card, PAN, etc.). ' +
@@ -25,66 +33,98 @@ const MOCK_DATA = {
   source: 'mock',
 };
 
-router.post('/extract-document', async (req, res) => {
-  const { image } = req.body || {};
-
+export function validateImageDataUrl(image) {
   if (!image || typeof image !== 'string') {
-    return res.status(400).json({ error: 'image field required (base64 data URL)' });
+    return { ok: false, status: 400, error: 'image field required (base64 data URL)' };
+  }
+  if (image.length > MAX_IMAGE_DATA_URL_CHARS) {
+    return { ok: false, status: 413, error: 'image payload exceeds maximum allowed size' };
   }
 
-  // Parse data URL → media_type + raw base64
-  const match = image.match(/^data:(image\/[a-z+]+);base64,(.+)$/is);
+  const match = image.match(/^data:([^;]+);base64,([A-Za-z0-9+/=\s]+)$/i);
   if (!match) {
-    return res.status(400).json({ error: 'image must be a base64 data URL (data:image/...;base64,...)' });
-  }
-  const mediaType = match[1].toLowerCase(); // e.g. "image/jpeg"
-  const base64Data = match[2];
-
-  const claude = getClaude();
-  if (!claude) {
-    // No API key — return deterministic mock so the UI flow stays unblocked
-    return res.json(MOCK_DATA);
+    return {
+      ok: false,
+      status: 400,
+      error: 'image must be a valid base64 data URL (data:image/jpeg|png|webp;base64,...)',
+    };
   }
 
-  try {
-    const resp = await claude.messages.create({
-      model: MODEL,
-      max_tokens: 500,
-      temperature: 0,
-      system: SYSTEM_PROMPT,
-      messages: [
-        {
-          role: 'user',
-          content: [
-            {
-              type: 'image',
-              source: { type: 'base64', media_type: mediaType, data: base64Data },
-            },
-            {
-              type: 'text',
-              text: 'Extract all readable fields from this ID document and return JSON only.',
-            },
-          ],
-        },
-      ],
-    });
-
-    const raw = resp.content
-      .filter((b) => b.type === 'text')
-      .map((b) => b.text)
-      .join('\n')
-      .trim();
-
-    const start = raw.indexOf('{');
-    const end = raw.lastIndexOf('}');
-    if (start === -1 || end === -1) throw new Error('no JSON in response');
-    const parsed = JSON.parse(raw.slice(start, end + 1));
-    return res.json({ ...parsed, source: 'claude' });
-  } catch (err) {
-    console.error('[extract-document] Claude error:', err.message || err);
-    // Soft fallback — return mock rather than 500 so demo keeps working
-    return res.json({ ...MOCK_DATA, source: 'mock_fallback', error: err.message });
+  const mediaType = match[1].trim().toLowerCase();
+  if (!ALLOWED_IMAGE_MIMES.has(mediaType)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Unsupported image MIME type. Allowed types: image/jpeg, image/png, image/webp',
+    };
   }
-});
 
-export default router;
+  const base64Data = match[2].replace(/\s+/g, '');
+  if (!base64Data) {
+    return { ok: false, status: 400, error: 'Empty base64 image payload' };
+  }
+
+  return { ok: true, mediaType, base64Data };
+}
+
+export function createExtractDocumentRouter({ getClaudeFn = getClaude } = {}) {
+  const router = Router();
+
+  router.post('/extract-document', async (req, res) => {
+    const { image } = req.body || {};
+    const validation = validateImageDataUrl(image);
+    if (!validation.ok) {
+      return res.status(validation.status).json({ error: validation.error });
+    }
+
+    const { mediaType, base64Data } = validation;
+
+    const claude = getClaudeFn();
+    if (!claude) {
+      return res.json(MOCK_DATA);
+    }
+
+    try {
+      const resp = await claude.messages.create({
+        model: MODEL,
+        max_tokens: 500,
+        temperature: 0,
+        system: SYSTEM_PROMPT,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'image',
+                source: { type: 'base64', media_type: mediaType, data: base64Data },
+              },
+              {
+                type: 'text',
+                text: 'Extract all readable fields from this ID document and return JSON only.',
+              },
+            ],
+          },
+        ],
+      });
+
+      const raw = resp.content
+        .filter((b) => b.type === 'text')
+        .map((b) => b.text)
+        .join('\n')
+        .trim();
+
+      const start = raw.indexOf('{');
+      const end = raw.lastIndexOf('}');
+      if (start === -1 || end === -1) throw new Error('no JSON in response');
+      const parsed = JSON.parse(raw.slice(start, end + 1));
+      return res.json({ ...parsed, source: 'claude' });
+    } catch (err) {
+      console.error('[extract-document] Claude error:', err.message || err);
+      return res.json({ ...MOCK_DATA, source: 'mock_fallback', error: 'extraction_fallback' });
+    }
+  });
+
+  return router;
+}
+
+export default createExtractDocumentRouter();

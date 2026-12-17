@@ -11,6 +11,10 @@ import { completeText } from '../middleware/claudeClient.js';
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } });
 const router = Router();
 
+const MAX_TEXT_CHARS = 2000;
+const MAX_QUESTION_CHARS = 500;
+const MAX_FIELD_CHARS = 64;
+
 const SYSTEM_PROMPT = `You are extracting structured profile data from a spoken Tamil or English response. The user was asked a question during onboarding for a government scheme app. Extract only the relevant field value. Return JSON only: { "field": string, "value": string | number, "confidence": "high" | "low", "clarification_needed": boolean }`;
 
 const PROFILE_SYSTEM_PROMPT = `You are extracting multiple profile fields from a single spoken Tamil or English sentence for a government scheme app. The user might say something like "My name is Rajan, I am 45 years old, I am a farmer from Coimbatore". Extract all recognizable fields. Return JSON only: { "fields": { "name": string|null, "age": number|null, "occupation": string|null, "district": string|null, "annual_income": number|null }, "transcript": string }`;
@@ -33,6 +37,13 @@ const MOCK_BY_FIELD = {
 
 router.post('/extract-intent', upload.single('audio'), async (req, res) => {
   const { language = 'ta', field = '', question = '', text: maybeText = '' } = req.body || {};
+  if (
+    String(maybeText).length > MAX_TEXT_CHARS ||
+    String(question).length > MAX_QUESTION_CHARS ||
+    String(field).length > MAX_FIELD_CHARS
+  ) {
+    return res.status(413).json({ error: 'Input text exceeds maximum allowed length' });
+  }
   const audioHint = req.file ? `(audio attached, ${req.file.size} bytes, ${req.file.mimetype})` : '(no audio)';
 
   // ── Multi-field profile extraction (Apply page voice fill) ──────────────

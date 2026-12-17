@@ -1,7 +1,17 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
-import { SAHAYAK_PIN, BENEFICIARIES, appendAudit } from '../utils/sahayakMock.js';
+import {
+  BENEFICIARIES,
+  appendAudit,
+  clearSahayakSession,
+  createSahayakSession,
+  getSessionRemainingMs,
+  isSessionExpired,
+  loadSahayakSession,
+  saveSahayakSession,
+  verifySahayakPin,
+} from '../utils/sahayakMock.js';
 import { evaluateAll } from '../utils/eligibilityEngine.js';
 import { useSchemes } from '../utils/schemesStore.js';
 import { formatBenefit, benefitToneClass, formatTotals } from '../utils/formatters.js';
@@ -27,27 +37,109 @@ import { t } from '../data/strings.js';
  * with it the old behaviour of printing a loan ceiling as though it were a
  * payout the volunteer could promise out loud.
  */
+const formatCountdown = (ms) => {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+};
+
 export default function SahayakMode({ lang = 'en', onExit }) {
-  const [phase, setPhase] = useState('pin'); // pin | scan | beneficiary
+  const [session, setSession] = useState(() => {
+    const existing = loadSahayakSession();
+    if (existing) return existing;
+    const fresh = createSahayakSession();
+    saveSahayakSession(fresh);
+    return fresh;
+  });
+  const [phase, setPhase] = useState(() => (session?.unlocked ? 'scan' : 'pin')); // pin | scan | beneficiary
   const [pinInput, setPinInput] = useState('');
   const [codeInput, setCodeInput] = useState('');
   const [beneficiary, setBeneficiary] = useState(null);
   const [err, setErr] = useState(null);
+  const [expiredNotice, setExpiredNotice] = useState(false);
+  const [remainingMs, setRemainingMs] = useState(() => getSessionRemainingMs(session));
   const nav = useNavigate();
   const ta = lang === 'ta';
 
+  const handleLockout = useCallback((currentBeneficiaryId = null) => {
+    clearSahayakSession();
+    appendAudit({
+      sahayak_action: 'session_expired',
+      scheme_id: null,
+      beneficiary_id: currentBeneficiaryId,
+    });
+    const fresh = createSahayakSession();
+    saveSahayakSession(fresh);
+    setSession(fresh);
+    setBeneficiary(null);
+    setPinInput('');
+    setCodeInput('');
+    setPhase('pin');
+    setRemainingMs(getSessionRemainingMs(fresh));
+    setExpiredNotice(true);
+    setErr(
+      ta
+        ? '1 மணி நேர அமர்வு காலாவதியாகி பூட்டப்பட்டது. புதிய PIN மூலம் மீண்டும் தொடரவும்.'
+        : '1-hour delegated session expired and locked automatically. Enter the new session PIN to continue.',
+    );
+  }, [ta]);
+
+  useEffect(() => {
+    const tick = () => {
+      if (isSessionExpired(session)) {
+        handleLockout(beneficiary?.id || null);
+        return;
+      }
+      setRemainingMs(getSessionRemainingMs(session));
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [session, beneficiary, handleLockout]);
+
+  const regeneratePin = () => {
+    clearSahayakSession();
+    const fresh = createSahayakSession();
+    saveSahayakSession(fresh);
+    setSession(fresh);
+    setRemainingMs(getSessionRemainingMs(fresh));
+    setPinInput('');
+    setErr(null);
+    setExpiredNotice(false);
+    setPhase('pin');
+  };
+
   const submitPin = () => {
-    if (pinInput === SAHAYAK_PIN) {
+    const check = verifySahayakPin(session, pinInput);
+    if (check.ok) {
+      saveSahayakSession(check.session);
+      setSession(check.session);
       setErr(null);
+      setExpiredNotice(false);
       setPhase('scan');
+      appendAudit({
+        sahayak_action: 'session_unlocked',
+        scheme_id: null,
+        beneficiary_id: null,
+      });
+    } else if (check.reason === 'expired') {
+      handleLockout(null);
     } else {
       setErr(ta ? 'தவறான PIN' : 'Wrong PIN');
     }
   };
 
   const submitCode = () => {
+    if (isSessionExpired(session)) {
+      handleLockout(beneficiary?.id || null);
+      return;
+    }
     const b = BENEFICIARIES[codeInput.trim()];
     if (b) {
+      const updated = { ...session, beneficiaryId: b.id };
+      saveSahayakSession(updated);
+      setSession(updated);
       setBeneficiary(b);
       setPhase('beneficiary');
       setErr(null);
@@ -62,14 +154,23 @@ export default function SahayakMode({ lang = 'en', onExit }) {
   };
 
   const initiateFor = (scheme_id) => {
+    if (isSessionExpired(session)) {
+      handleLockout(beneficiary?.id || null);
+      return;
+    }
     appendAudit({
       sahayak_action: 'initiated_application',
       scheme_id,
       beneficiary_id: beneficiary.id,
     });
-    // Switch to this beneficiary's "vault" temporarily via sessionStorage
+    // Switch to this beneficiary's scoped session temporarily via sessionStorage
     sessionStorage.setItem('sevai_sahayak_beneficiary', JSON.stringify(beneficiary));
     nav(`/apply/${scheme_id}?sahayak=1`);
+  };
+
+  const handleExit = () => {
+    clearSahayakSession();
+    onExit();
   };
 
   const panel = 'surface-tray max-w-[420px] mx-auto';
@@ -89,9 +190,14 @@ export default function SahayakMode({ lang = 'en', onExit }) {
                 {t('sahayak_title', lang)}
               </div>
             </div>
-            <button onClick={onExit} className="btn-secondary compact !py-2.5 !px-5 !text-[15px]" lang={lang}>
-              {ta ? 'வெளியேறு' : 'Exit'}
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="u-meta tabular" aria-live="off" lang={lang}>
+                {ta ? 'மீதமுள்ள நேரம்' : 'Session'} · {formatCountdown(remainingMs)}
+              </span>
+              <button onClick={handleExit} className="btn-secondary compact !py-2.5 !px-5 !text-[15px]" lang={lang}>
+                {ta ? 'வெளியேறு' : 'Exit'}
+              </button>
+            </div>
           </div>
         </header>
 
@@ -110,9 +216,29 @@ export default function SahayakMode({ lang = 'en', onExit }) {
                   <h2 className="u-display text-[26px] text-ink" lang={lang}>
                     {t('sahayak_enter_pin', lang)}
                   </h2>
-                  <p className="u-meta mt-3" lang={lang}>
-                    {ta ? 'மாதிரி PIN: 9999' : 'Demo PIN: 9999'}
-                  </p>
+                  <div className="well mt-4 px-4 py-3 flex items-center justify-between gap-3">
+                    <div>
+                      <div className="u-meta" lang={lang}>
+                        {ta ? '1 மணி நேர அமர்வு PIN' : '1-hour session PIN'}
+                      </div>
+                      <div className="tabular text-[20px] font-semibold tracking-[0.2em] text-ink mt-0.5">
+                        {session.pin}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={regeneratePin}
+                      className="btn-secondary compact !py-1.5 !px-3 !text-[13px]"
+                      lang={lang}
+                    >
+                      {ta ? 'புதிய PIN' : 'New PIN'}
+                    </button>
+                  </div>
+                  {expiredNotice && (
+                    <p className="u-meta mt-2 text-muted" lang={lang}>
+                      {ta ? 'முந்தைய அமர்வு காலாவதியானது' : 'Previous session expired'}
+                    </p>
+                  )}
 
                   <input
                     type="password"

@@ -9,7 +9,7 @@ import { QUESTIONS } from '../data/profileSchema.js';
 import { MatchReason } from '../components/Thread.jsx';
 import { formatBenefit, benefitToneClass } from '../utils/formatters.js';
 import { addApplication } from '../utils/applications.js';
-import { appendAudit } from '../utils/sahayakMock.js';
+import { appendAudit, loadSahayakSession } from '../utils/sahayakMock.js';
 import SuccessAnimation from '../components/SuccessAnimation.jsx';
 import CrossSchemeChain from '../components/CrossSchemeChain.jsx';
 import DocumentScanner from '../components/DocumentScanner.jsx';
@@ -89,6 +89,10 @@ export default function Apply() {
   const { vault: ownVault, setVault } = useVault();
   const vault = useMemo(() => {
     if (!isSahayak) return ownVault;
+    const activeSession = loadSahayakSession();
+    if (!activeSession || !activeSession.unlocked) {
+      return ownVault;
+    }
     try {
       return JSON.parse(sessionStorage.getItem('sevai_sahayak_beneficiary') || '{}');
     } catch {
