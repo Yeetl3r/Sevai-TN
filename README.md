@@ -225,4 +225,4 @@ Multi-channel reach is central to the concept and the first thing a production d
 
 ## Team
 
-Built at Nanohack 2K26, SIMATS, by **V Varadharajan** (lead), **Abishek VPT**, **L Prashanth**, and **Mridah Shivakumar**.
+Built at Nanohack 2K26, SIMATS, by **Abishek VPT**, **V Varadharajan**, **L Prashanth**, and **Mridah Shivakumar**.
